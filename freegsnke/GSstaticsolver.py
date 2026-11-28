@@ -73,6 +73,12 @@ class NKGSsolver:
         • Compatible equilibrium geometry
     """
 
+    #: Maximum number of times a trial step is shrunk (by 0.75 each time) when
+    #: the GS residual cannot be evaluated (typically because the O-point is
+    #: lost). Bounds the step-resizing loops in `forward_solve` and
+    #: `inverse_solve`; 0.75**30 ~ 2e-4, i.e. the step has effectively vanished.
+    max_step_shrinks = 30
+
     def __init__(
         self,
         eq: object,
@@ -703,7 +709,7 @@ class NKGSsolver:
 
         try:
             eq.tokamak_psi = self.tokamak_psi.reshape(self.nx, self.ny)
-        except:
+        except Exception:
             pass
 
     def relative_norm_residual(self, res: np.ndarray, psi: np.ndarray) -> float:
@@ -905,6 +911,14 @@ class NKGSsolver:
 
         The algorithm is designed for robustness in highly
         nonlinear free-boundary equilibrium problems.
+
+        If no step size along the proposed update yields an evaluable residual
+        (e.g. every step loses the O-point) within ``self.max_step_shrinks``
+        reductions, the solve stops early instead of retrying indefinitely:
+        ``self.step_exhausted`` is set to True, a RuntimeWarning is issued, and
+        ``eq`` is updated with the best state found (not converged; check
+        ``self.relative_change``). A non-finite Newton–Krylov update is replaced
+        by a Picard update before any resizing.
         """
 
         # suppress overrides verbose
@@ -912,6 +926,8 @@ class NKGSsolver:
             verbose = False
 
         picard_flag = 0
+        step_exhausted = False
+        self.step_exhausted = False
 
         # ------------------------------------------------------------
         # Initial trial plasma flux
@@ -945,7 +961,7 @@ class NKGSsolver:
                 control_trial_psi = True
                 log.append("Initial guess for plasma_psi successful, residual found.")
 
-            except:
+            except Exception:
                 trial_plasma_psi /= 0.8
                 n_up += 1
                 log.append("Initial guess for plasma_psi failed, trying to scale...")
@@ -1043,6 +1059,14 @@ class NKGSsolver:
                 )
 
             # --------------------------------------------------------
+            # Guard against non-finite updates
+            # (shrinking a NaN/inf step can never make it valid)
+            # --------------------------------------------------------
+            if not np.all(np.isfinite(update)):
+                log.append("Non-finite update found, replaced with a Picard update.")
+                update = -1.0 * res0
+
+            # --------------------------------------------------------
             # Optional symmetry enforcement
             # --------------------------------------------------------
             if force_up_down_symmetric:
@@ -1064,7 +1088,8 @@ class NKGSsolver:
             # If critical points disappear, shrink step
             # --------------------------------------------------------
             new_residual_flag = True
-            while new_residual_flag:
+            n_shrinks = 0
+            while new_residual_flag and (n_shrinks <= self.max_step_shrinks):
                 try:
                     # check update does not cause the disappearance of the Opoint
                     n_trial_plasma_psi = trial_plasma_psi + update
@@ -1080,11 +1105,24 @@ class NKGSsolver:
 
                     new_residual_flag = False
 
-                except:
+                except Exception:
                     log.append(
                         "Update resizing triggered due to failure to find a critical points."
                     )
                     update *= 0.75
+                    n_shrinks += 1
+
+            if new_residual_flag:
+                # no step size along this update keeps the residual evaluable:
+                # stop rather than retry indefinitely
+                log.append(
+                    f"Step size exhausted after {n_shrinks} reductions (no valid critical points for any step). Stopping."
+                )
+                step_exhausted = True
+                if verbose:
+                    for x in log:
+                        print(x)
+                break
 
             # --------------------------------------------------------
             # Accept or reject update
@@ -1123,7 +1161,7 @@ class NKGSsolver:
 
                     else:
                         starting_direction = np.copy(res0)
-                except:
+                except Exception:
                     starting_direction = np.copy(res0)
                 rel_change = 1.0 * new_rel_change
                 norm_rel_change = 1.0 * new_norm_rel_change
@@ -1135,16 +1173,28 @@ class NKGSsolver:
                 log.append("Increase in residual, update reduction triggered.")
                 # log.append(reduce_by)
                 new_residual_flag = True
-                while new_residual_flag:
+                n_shrinks = 0
+                while new_residual_flag and (n_shrinks <= self.max_step_shrinks):
                     try:
                         n_trial_plasma_psi = trial_plasma_psi + update * reduce_by
                         res0 = self.F_function(
                             n_trial_plasma_psi, self.tokamak_psi, profiles
                         )
                         new_residual_flag = False
-                    except:
+                    except Exception:
                         log.append("reduction!")
                         reduce_by *= 0.75
+                        n_shrinks += 1
+
+                if new_residual_flag:
+                    log.append(
+                        f"Step size exhausted after {n_shrinks} reductions (no valid critical points for any step). Stopping."
+                    )
+                    step_exhausted = True
+                    if verbose:
+                        for x in log:
+                            print(x)
+                    break
 
                 starting_direction = np.copy(res0)
                 trial_plasma_psi = n_trial_plasma_psi.copy()
@@ -1180,14 +1230,43 @@ class NKGSsolver:
                 self.Z,
                 (self.tokamak_psi + trial_plasma_psi).reshape(self.nx, self.ny),
             )
+        elif step_exhausted:
+            # the last successful evaluation may have been an exploratory one:
+            # resynchronise the profiles with the solution being returned
+            try:
+                profiles.Jtor(
+                    self.R,
+                    self.Z,
+                    (self.tokamak_psi + trial_plasma_psi).reshape(self.nx, self.ny),
+                )
+            except Exception as e:
+                raise RuntimeError(
+                    "Forward static solve stopped (step size exhausted) and the last "
+                    "accepted plasma_psi can no longer be evaluated."
+                ) from e
         eq.set_plasma_psi(trial_plasma_psi.reshape(self.nx, self.ny))
         self.port_critical(eq=eq, profiles=profiles)
+
+        self.step_exhausted = step_exhausted
+        if step_exhausted:
+            warn(
+                "Forward static solve stopped early: no step size along the update "
+                "keeps valid critical points (e.g. the O-point is lost). "
+                f"Returning the best state found (relative change {self.relative_change:.2e}); "
+                "the solve has NOT converged.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         # ------------------------------------------------------------
         # Print output to user
         # ------------------------------------------------------------
         if not suppress:
-            if rel_change > target_relative_tolerance:
+            if step_exhausted:
+                print(
+                    f"Forward static solve STOPPED (step size exhausted, no valid critical points for any step). Tolerance {self.relative_change:.2e} (vs. requested {target_relative_tolerance:.2e}) after {int(iterations)}/{int(max_solving_iterations)} iterations."
+                )
+            elif rel_change > target_relative_tolerance:
                 print(
                     f"Forward static solve DID NOT CONVERGE. Tolerance {rel_change:.2e} (vs. requested {target_relative_tolerance:.2e}) reached in {int(iterations)}/{int(max_solving_iterations)} iterations."
                 )
@@ -2026,7 +2105,12 @@ class NKGSsolver:
                 ).reshape(-1)
 
                 resize = True
-                while resize:
+                n_shrinks = 0
+                scale = 1.0
+                # largest step size for which the GS residual could be evaluated
+                # (O-point found) even though no X-point was kept
+                largest_evaluable_scale = None
+                while resize and (n_shrinks < self.max_step_shrinks):
                     try:
                         GS_residual = self.F_function(
                             tokamak_psi=self.tokamak_psi.reshape(-1)
@@ -2037,7 +2121,9 @@ class NKGSsolver:
                         if len(profiles.xpt):
                             # The update is approved:
                             resize = False
-                    except:
+                        elif largest_evaluable_scale is None:
+                            largest_evaluable_scale = 1.0 * scale
+                    except Exception:
                         pass
 
                     if resize:
@@ -2046,6 +2132,37 @@ class NKGSsolver:
                         delta_current *= 0.75
                         delta_tokamak_psi *= 0.75
                         previous_rel_delta_psit *= 0.75
+                        scale *= 0.75
+                        n_shrinks += 1
+
+                if resize:
+                    # no step size keeps both O- and X-points: stop resizing
+                    # (the forward solve below re-evaluates the profiles)
+                    if largest_evaluable_scale is not None:
+                        # the O-point survives but the X-point does not, for any
+                        # step size (e.g. a limited target): accept the largest such step
+                        restore = largest_evaluable_scale / scale
+                        delta_current *= restore
+                        delta_tokamak_psi *= restore
+                        previous_rel_delta_psit *= restore
+                        msg = (
+                            "no step size of the control current update keeps an X-point; "
+                            "accepting the largest step that keeps the O-point (plasma becomes limited)."
+                        )
+                    else:
+                        # the O-point is lost for every step size: skip the update.
+                        # previous_rel_delta_psit is set back to the size of the
+                        # rejected update, so that the skipped update is not
+                        # mistaken for convergence of the coil currents
+                        delta_current *= 0.0
+                        delta_tokamak_psi *= 0.0
+                        previous_rel_delta_psit /= scale
+                        msg = "no step size of the control current update keeps an O-point; the update is skipped."
+                    warn(
+                        f"Inverse solve: after {n_shrinks} reductions, {msg}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
             self.rel_psit_updates.append(previous_rel_delta_psit)
 

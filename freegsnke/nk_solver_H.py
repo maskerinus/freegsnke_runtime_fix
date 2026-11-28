@@ -38,6 +38,11 @@ class nksolver:
     F(x_0 + dx) is minimum.
     """
 
+    #: Maximum number of times an exploratory step is shrunk (by 0.75 each
+    #: time) when evaluating F at x_0 + dx raises. 0.75**30 ~ 2e-4: beyond
+    #: this the direction is considered unusable and is dropped.
+    max_step_shrinks = 30
+
     def __init__(
         self,
         problem_dimension: int,
@@ -80,9 +85,16 @@ class nksolver:
     ) -> np.ndarray | None:
         """Explore direction dx and propose a new direction for next exploration.
 
-        If evaluating `F_function` at ``x0 + dx`` raises, the step is repeatedly
-        shrunk by a factor 0.75 (together with the stored direction `Q`) until it
-        succeeds. Updates the residual-space bases and the Hessenberg matrix.
+        If evaluating `F_function` at ``x0 + dx`` raises, the step is shrunk by
+        a factor 0.75 (together with the stored direction `Q`) and retried, at
+        most `max_step_shrinks` times. Updates the residual-space bases and the
+        Hessenberg matrix.
+
+        The direction is reported as unusable (the method returns None and sets
+        ``self.direction_failed = True``) when `dx` is not finite, when no
+        shrunk step can be evaluated, or when the evaluated step produces no
+        change in the residual (which would otherwise give a 0/0 and NaN
+        coefficients). Nothing is written to the bases in that case.
 
         Parameters
         ----------
@@ -105,22 +117,45 @@ class nksolver:
         -------
         np.ndarray or None
             The normalised direction to be explored next (1d of length
-            `problem_dimension`), or None if `build_next` is False.
+            `problem_dimension`), or None if `build_next` is False or if the
+            direction could not be used (see ``self.direction_failed``).
         """
+
+        self.direction_failed = False
+
+        # a non-finite (or null) direction can never be rescued by shrinking it
+        if not (np.all(np.isfinite(dx)) and np.any(dx)):
+            self.direction_failed = True
+            return None
 
         # res_now = np.copy(R0)
         # calculate residual at explored point x0+dx
         res_calculated = False
+        n_shrinks = 0
         dx1 = np.copy(dx)
-        while res_calculated is False:
+        while (res_calculated is False) and (n_shrinks <= self.max_step_shrinks):
             try:
                 candidate_x = x0 + dx1
                 R_dx = F_function(candidate_x, *args)
                 res_calculated = True
-            except:
+            except Exception:
                 dx1 *= 0.75
                 self.Q[:, self.n_it] *= 0.75
+                n_shrinks += 1
+
+        if res_calculated is False:
+            # no step along this direction can be evaluated
+            self.direction_failed = True
+            return None
+
         useful_residual = R_dx - R0
+        n_useful_residual = np.linalg.norm(useful_residual)
+        if not (np.isfinite(n_useful_residual) and n_useful_residual > 0):
+            # the explored step had no measurable effect on the residual
+            # (e.g. it was shrunk below floating point resolution of x0):
+            # using it would divide by zero and poison the coefficients with NaN
+            self.direction_failed = True
+            return None
         # dot_product = np.dot(useful_residual, R0)
 
         # if self.force_sign_alignment and (dot_product > 0):
@@ -140,7 +175,7 @@ class nksolver:
         #             self.Q[:, self.n_it] *= 0.75
         #     useful_residual = R_dx - R0
 
-        self.n_G[self.n_it] = np.linalg.norm(useful_residual)
+        self.n_G[self.n_it] = n_useful_residual
         self.G[:, self.n_it] = useful_residual
         self.Gn[:, self.n_it] = useful_residual / self.n_G[self.n_it]
         self.collinearity[: self.n_it, self.n_it] = np.sum(
@@ -164,7 +199,11 @@ class nksolver:
             # append to Hessenberg matrix and normalize
             self.Hm[self.n_it + 1, self.n_it] = np.linalg.norm(next_candidate)
             # normalise the candidate direction for next iteration
-            next_candidate /= self.Hm[self.n_it + 1, self.n_it]
+            # (if the residual is already spanned, next_candidate is null and the
+            # next call to Arnoldi_unit reports it as unusable instead of
+            # propagating a 0/0)
+            if self.Hm[self.n_it + 1, self.n_it] > 0:
+                next_candidate /= self.Hm[self.n_it + 1, self.n_it]
 
             # # build the relevant Givens rotation
             # givrot = np.eye(self.n_it + 2)
@@ -215,6 +254,11 @@ class nksolver:
 
         The best candidate step combining all explored directions is stored at
         ``self.dx``, with coefficients in ``self.coeffs``.
+
+        Directions that cannot be used (see `Arnoldi_unit`) end the exploration;
+        the step is then built from the directions explored before them. If not
+        even the first direction can be used, ``self.coeffs`` is empty and
+        ``self.dx`` is a null step. ``self.dx`` is always finite.
 
         Parameters
         ----------
@@ -291,21 +335,36 @@ class nksolver:
         dx *= this_step_size
         self.Q[:, self.n_it] = np.copy(dx)
 
+        # coefficients of the directions successfully explored so far
+        # (empty if not even the first direction can be used: the step is then null)
+        coeffs = np.zeros(0)
+
         explore = 1
         while explore:
             # build Arnoldi update
             dx = self.Arnoldi_unit(x0, dx, R0, F_function, args)
 
+            if self.direction_failed:
+                # direction n_it is unusable: drop it and keep the previous ones
+                self.n_it -= 1
+                break
+
             # prepare to calculate explained residual
-            collinearity_penalty = np.diag(
-                np.max(
-                    1
-                    / (1 - np.abs(self.collinearity[: self.n_it + 1, : self.n_it + 1]))
-                    ** 2,
-                    axis=0,
+            with np.errstate(divide="ignore", invalid="ignore"):
+                collinearity_penalty = np.diag(
+                    np.max(
+                        1
+                        / (
+                            1
+                            - np.abs(
+                                self.collinearity[: self.n_it + 1, : self.n_it + 1]
+                            )
+                        )
+                        ** 2,
+                        axis=0,
+                    )
+                    - 1
                 )
-                - 1
-            )
             collinear_aware_regulariz = (
                 np.eye(self.n_it + 1) * self.l2_reg
                 + collinearity_penalty * self.collinearity_reg
@@ -317,11 +376,19 @@ class nksolver:
                 self.G[:, : self.n_it + 1].T @ self.G[:, : self.n_it + 1]
                 + self.collinear_aware_regulariz
             )
-            coeffs = np.dot(
-                np.linalg.solve(A, np.eye(A.shape[0])),
-                np.dot(self.G[:, : self.n_it + 1].T, -R0),
-            )
-            coeffs = np.clip(coeffs, -clip, clip)
+            try:
+                new_coeffs = np.dot(
+                    np.linalg.solve(A, np.eye(A.shape[0])),
+                    np.dot(self.G[:, : self.n_it + 1].T, -R0),
+                )
+            except np.linalg.LinAlgError:
+                new_coeffs = np.full(self.n_it + 1, np.nan)
+            if not np.all(np.isfinite(new_coeffs)):
+                # e.g. a direction exactly collinear with a previous one:
+                # drop it and keep the previous (finite) solution
+                self.n_it -= 1
+                break
+            coeffs = np.clip(new_coeffs, -clip, clip)
             # calculare the corresponding fraction of residual that is currently explained
             expl_res = np.sum(
                 self.G[:, : self.n_it + 1] * coeffs[np.newaxis, :], axis=1
