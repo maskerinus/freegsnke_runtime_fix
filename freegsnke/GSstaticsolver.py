@@ -21,6 +21,8 @@ along with FreeGSNKE. If not, see <http://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
+import hashlib
+from collections import OrderedDict
 from copy import deepcopy
 from warnings import warn
 
@@ -32,6 +34,89 @@ from .gradshafranov import Greens
 from .gs_solver import GSDSTSolver, GSLUSolver
 from .inverse import Inverse_optimizer, _solve_regularized_lstsq
 from .multigrid import createMultigridSolver
+
+# ----------------------------------------------------------------------------
+# Geometry cache shared by NKGSsolver instances (opt-in: reuse_geometry=True)
+# ----------------------------------------------------------------------------
+# Objects that depend only on the computational grid (and on the linear solver
+# settings) are stored here, so that solvers built on the same grid reuse them
+# instead of rebuilding them. The cache keeps the most recently used grids only
+# (see set_geometry_cache_size), since the boundary Green's matrix can be large
+# (about 0.2 GB at 129x257, 1.6 GB at 257x513).
+_GEOMETRY_CACHE: OrderedDict = OrderedDict()
+_GEOMETRY_CACHE_SIZE = 1
+
+
+def _grid_key(R: np.ndarray, Z: np.ndarray) -> tuple:
+    """
+    Exact key of a computational grid: shapes, dtypes and a hash of the
+    coordinate values.
+
+    Parameters
+    ----------
+    R, Z : np.ndarray
+        Grid coordinate arrays of the equilibrium.
+
+    Returns
+    -------
+    tuple
+        Hashable key identifying the grid exactly.
+    """
+    h = hashlib.sha1()
+    for a in (R, Z):
+        a = np.ascontiguousarray(a)
+        h.update(str((a.shape, a.dtype.str)).encode())
+        h.update(a.tobytes())
+    return (np.shape(R), h.hexdigest())
+
+
+def _geometry_cache_entry(key: tuple) -> dict:
+    """
+    Return the cache entry for `key` (created empty if missing), marking it as
+    most recently used and evicting the oldest entries beyond the cache size.
+
+    Parameters
+    ----------
+    key : tuple
+        Grid key from `_grid_key`.
+
+    Returns
+    -------
+    dict
+        Mutable cache entry for this grid.
+    """
+    entry = _GEOMETRY_CACHE.pop(key, None)
+    if entry is None:
+        entry = {}
+    _GEOMETRY_CACHE[key] = entry
+    while len(_GEOMETRY_CACHE) > max(_GEOMETRY_CACHE_SIZE, 1):
+        _GEOMETRY_CACHE.popitem(last=False)
+    return entry
+
+
+def clear_geometry_cache() -> None:
+    """
+    Release all cached geometry (boundary Green's matrices and linear solvers)
+    shared by solvers created with ``reuse_geometry=True``. Solvers already
+    created keep their own references.
+    """
+    _GEOMETRY_CACHE.clear()
+
+
+def set_geometry_cache_size(n_grids: int) -> None:
+    """
+    Set how many grids the geometry cache keeps (default 1). Older grids are
+    released first.
+
+    Parameters
+    ----------
+    n_grids : int
+        Number of grids to keep (at least 1).
+    """
+    global _GEOMETRY_CACHE_SIZE
+    _GEOMETRY_CACHE_SIZE = max(int(n_grids), 1)
+    while len(_GEOMETRY_CACHE) > _GEOMETRY_CACHE_SIZE:
+        _GEOMETRY_CACHE.popitem(last=False)
 
 
 class NKGSsolver:
@@ -90,6 +175,7 @@ class NKGSsolver:
         solver_type: str = "LUsparse",
         mg_kwargs: dict | None = None,
         max_batch_size: int | float = 2_000_000_000,
+        reuse_geometry: bool = False,
     ) -> None:
         """
         Initialise the Grad–Shafranov nonlinear solver.
@@ -140,6 +226,15 @@ class NKGSsolver:
             boundary flux, allowing for further reduction in memory footprint. Only applicable when
             `cache_greens=False`, ignored otherwise. Float type values supported for convenience (to allow for
             use of scientific notation, e.g. `max_batch_size=2e9`).
+        reuse_geometry : bool, optional (default=False)
+            If True, objects that depend only on the grid are shared with other
+            solvers created with ``reuse_geometry=True`` on an identical grid,
+            instead of being rebuilt: the boundary Green's matrix (when
+            `cache_greens=True`; stored read-only) and, for
+            ``solver_type="LUsparse"``, the factorised linear solver. Results
+            are bit-for-bit identical to building them anew. The cache keeps
+            the most recent grid only by default (see `set_geometry_cache_size`
+            and `clear_geometry_cache`).
 
         Raises
         ------
@@ -200,8 +295,23 @@ class NKGSsolver:
             collinearity_reg=collinearity_reg,
         )
 
+        # geometry shared with other solvers on the same grid (opt-in)
+        geometry = _geometry_cache_entry(_grid_key(R, Z)) if reuse_geometry else None
+        self.reuse_geometry = bool(reuse_geometry)
+
         # define the GS linear solver (del*Psi=RHS with fixed RHS)
-        self.configureLinearSolver(solver_type, gs_operator_order, mg_kwargs)
+        linear_key = ("linear", solver_type, gs_operator_order)
+        if (
+            geometry is not None
+            and solver_type == "LUsparse"
+            and linear_key in geometry
+        ):
+            self.linear_GS_solver = geometry[linear_key]
+            self.gs_operator_order = self.linear_GS_solver.order
+        else:
+            self.configureLinearSolver(solver_type, gs_operator_order, mg_kwargs)
+            if geometry is not None and solver_type == "LUsparse":
+                geometry[linear_key] = self.linear_GS_solver
 
         # collect boundary grid indices for Dirichlet conditions
         bndry_indices = np.concatenate(
@@ -216,7 +326,14 @@ class NKGSsolver:
 
         # Cache Greens function if necessary
         if cache_greens:
-            self.greenfunc = self._build_full_boundary_greens()
+            if geometry is not None and "boundary_greens" in geometry:
+                self.greenfunc = geometry["boundary_greens"]
+            else:
+                self.greenfunc = self._build_full_boundary_greens()
+                if geometry is not None:
+                    # shared between solvers: protect against in-place changes
+                    self.greenfunc.flags.writeable = False
+                    geometry["boundary_greens"] = self.greenfunc
             self._max_batch_size = None
         else:
             self.greenfunc = None
