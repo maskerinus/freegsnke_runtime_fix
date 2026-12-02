@@ -31,7 +31,7 @@ import numpy as np
 from . import gradshafranov, multigrid
 from . import nk_solver_H as nk_solver
 from .gradshafranov import Greens
-from .gs_solver import GSDSTSolver, GSLUSolver
+from .gs_solver import GSDSTSolver, GSLUSolver, GSSeparableSolver
 from .inverse import Inverse_optimizer, _solve_regularized_lstsq
 from .multigrid import createMultigridSolver
 
@@ -216,8 +216,12 @@ class NKGSsolver:
             (reducing memory usage by up to an order of magnitude).
         solver_type: str, optional (default='LUsparse')
             The type of linear solver to use for the GS equation. Supported
-            options are 'LUsparse', 'DST', 'multigrid'. 'LUsparse' supports
-            order 2,4. The 'DST' solver is faster, but only supports order 2.
+            options are 'LUsparse', 'separable', 'DST', 'multigrid'.
+            'LUsparse' supports order 2,4. 'separable' solves exactly the same
+            discrete system as 'LUsparse' (orders 2,4; answers agree to
+            round-off) by matrix decomposition, using the separability of the
+            operator: several times faster per solve and much less memory. The
+            'DST' solver is faster, but only supports order 2.
             Use of 'multigrid' is discouraged and is planned to be deprecated.
         mg_kwargs: dict|None, optional (default = None)
             dict with optional keyword arguments to pass to
@@ -233,7 +237,8 @@ class NKGSsolver:
             solvers created with ``reuse_geometry=True`` on an identical grid,
             instead of being rebuilt: the boundary Green's matrix (when
             `cache_greens=True`; stored read-only) and, for
-            ``solver_type="LUsparse"``, the factorised linear solver. Results
+            ``solver_type="LUsparse"`` or ``"separable"``, the factorised
+            linear solver. Results
             are bit-for-bit identical to building them anew. The cache keeps
             the most recent grid only by default (see `set_geometry_cache_size`
             and `clear_geometry_cache`).
@@ -326,14 +331,14 @@ class NKGSsolver:
         linear_key = ("linear", solver_type, gs_operator_order)
         if (
             geometry is not None
-            and solver_type == "LUsparse"
+            and solver_type in ("LUsparse", "separable")
             and linear_key in geometry
         ):
             self.linear_GS_solver = geometry[linear_key]
             self.gs_operator_order = self.linear_GS_solver.order
         else:
             self.configureLinearSolver(solver_type, gs_operator_order, mg_kwargs)
-            if geometry is not None and solver_type == "LUsparse":
+            if geometry is not None and solver_type in ("LUsparse", "separable"):
                 geometry[linear_key] = self.linear_GS_solver
 
         # collect boundary grid indices for Dirichlet conditions
@@ -728,7 +733,13 @@ class NKGSsolver:
 
     def configureLinearSolver(
         self, solver_type: str, order: int | None, mg_kwargs: dict | None
-    ) -> GSLUSolver | GSDSTSolver | multigrid.MGJacobi | multigrid.MGDirect:
+    ) -> (
+        GSLUSolver
+        | GSSeparableSolver
+        | GSDSTSolver
+        | multigrid.MGJacobi
+        | multigrid.MGDirect
+    ):
         """
         Creates and assigns the linear solver `self.linear_GS_solver` using the arguments provided.
 
@@ -751,6 +762,10 @@ class NKGSsolver:
             if order is None:
                 order = 4
             self.linear_GS_solver = GSLUSolver(self.R, self.Z, order=order)
+        elif solver_type == "separable":
+            if order is None:
+                order = 4
+            self.linear_GS_solver = GSSeparableSolver(self.R, self.Z, order=order)
 
         elif solver_type == "DST":
             if order is None:
