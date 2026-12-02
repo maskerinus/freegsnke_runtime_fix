@@ -118,6 +118,8 @@ class Jtor_refiner:
         copy_into(self, obj, "hnnx")
         copy_into(self, obj, "hnny")
         copy_into(self, obj, "nnxy")
+        # the limiter outline is needed to rebuild the refinement masks
+        copy_into(self, obj, "path")
 
         obj.prepare_for_refinement()
 

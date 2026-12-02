@@ -696,12 +696,11 @@ class Jtor_universal:
         refined_jtor = refined_jtor.reshape(
             -1, self.jtor_refiner.nnx, self.jtor_refiner.nny
         )
-        self.dJtordpsi = self.jtor_refiner.build_from_refined_jtor(
-            self.pure_djtordpsi,
-            self.dJtordpsi.reshape(-1),
-            self.jtor_refiner.nnx,
-            self.jtor_refiner.nny,
-        )
+        # the derivative is not refined: keep the unrefined dJtor/dpsi
+        # (build_from_refined_jtor takes refined values, which are not
+        # computed for the derivative; the previous call passed the wrong
+        # number of arguments and raised a TypeError for every profile)
+        self.dJtordpsi = np.copy(self.pure_djtordpsi)
 
         self.jtor = self.jtor_refiner.build_from_refined_jtor(
             self.pure_jtor, refined_jtor
