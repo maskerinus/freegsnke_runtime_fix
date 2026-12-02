@@ -2068,6 +2068,7 @@ class NKGSsolver:
         target_relative_psit_update: float = 1e-3,
         max_solving_iterations: int = 100,
         max_iter_per_update: int = 5,
+        max_iter_close: int = 50,
         Picard_handover: float = 0.15,
         step_size: float = 2.5,
         scaling_with_n: float = -1.0,
@@ -2151,6 +2152,13 @@ class NKGSsolver:
         max_iter_per_update : int, optional (default=5)
             Maximum number of forward GS iterations performed after each
             coil current update.
+
+        max_iter_close : int, optional (default=50)
+            Maximum number of forward GS iterations after each coil current
+            update once the solve is close to convergence (coil updates and
+            residual both small). For vertically unstable plasmas, long
+            forward solves at fixed coil currents let the plasma drift and
+            waste residual evaluations: use 1 (with max_iter_per_update=1).
 
         Picard_handover : float, optional (default=0.15)
             Relative residual threshold above which Picard iteration
@@ -2352,7 +2360,7 @@ class NKGSsolver:
                     rel_change_full < 50 * target_relative_tolerance
                 ):
                     # use more iterations if 'close to solution'
-                    this_max_iter_per_update = 50
+                    this_max_iter_per_update = max_iter_close
                 else:
                     this_max_iter_per_update = 1.0 * max_iter_per_update
             else:
@@ -2584,6 +2592,7 @@ class NKGSsolver:
         target_relative_psit_update: float = 1e-3,
         max_solving_iterations: int = 100,
         max_iter_per_update: int = 5,
+        max_iter_close: int = 50,
         Picard_handover: float = 0.1,
         step_size: float = 2.5,
         scaling_with_n: float = -1.0,
@@ -2693,6 +2702,10 @@ class NKGSsolver:
             (Inverse mode only)
             Maximum forward GS iterations performed after each
             coil current update.
+
+        max_iter_close : int, optional (default=50)
+            (Inverse mode only)
+            See `inverse_solve`. Use 1 for vertically unstable plasmas.
 
         Picard_handover : float, optional (default=0.1)
             Relative GS residual threshold above which Picard iteration
@@ -2814,6 +2827,7 @@ class NKGSsolver:
                 target_relative_psit_update=target_relative_psit_update,
                 max_solving_iterations=max_solving_iterations,
                 max_iter_per_update=max_iter_per_update,
+                max_iter_close=max_iter_close,
                 Picard_handover=Picard_handover,
                 step_size=step_size,
                 scaling_with_n=scaling_with_n,
