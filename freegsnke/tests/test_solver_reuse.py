@@ -1,8 +1,11 @@
-"""Tests for the opt-in geometry cache of NKGSsolver (reuse_geometry=True).
+"""Tests for reusing NKGSsolver work across solves.
 
-Solvers created with reuse_geometry=True on an identical grid share the
-boundary Green's matrix and the factorised linear solver instead of rebuilding
-them. Results must be bit-for-bit identical to solvers that build their own.
+- Geometry cache (reuse_geometry=True): solvers on an identical grid share the
+  boundary Green's matrix and the factorised linear solver instead of
+  rebuilding them.
+- NKGSsolver.reset(): one solver reused for several solves.
+
+In both cases results must be bit-for-bit identical to new solvers.
 """
 
 from pathlib import Path
@@ -98,3 +101,66 @@ def test_different_grids_do_not_share_and_cache_is_bounded(tokamak):
     assert a3.greenfunc is a2.greenfunc
     assert len(GSstaticsolver._GEOMETRY_CACHE) == 2
     assert b2.greenfunc is not b.greenfunc  # b was evicted before the resize
+
+
+# ----------------------------------------------------------------------------
+# NKGSsolver.reset(): reuse one solver for several solves
+# ----------------------------------------------------------------------------
+def _perturbed_forward(tokamak, solver_for, factors):
+    eq, profiles = _equilibrium(tokamak)
+    base = np.load(TEST_DATA_DIR / "test_controlCurrents.npy")
+    eq.tokamak.setControlCurrents(base * factors)
+    solver = solver_for(eq)
+    solver.forward_solve(eq, profiles, target_relative_tolerance=1e-8, suppress=True)
+    return eq.psi().tobytes(), solver.relative_change, solver
+
+
+@pytest.mark.parametrize("reuse_geometry", [False, True])
+def test_reset_reuse_is_bit_identical_to_new_solvers(tokamak, reuse_geometry):
+    rng = np.random.default_rng(3)
+    n_control = len(np.load(TEST_DATA_DIR / "test_controlCurrents.npy"))
+    factors = [1 + 0.02 * rng.uniform(-1, 1, n_control) for _ in range(3)]
+
+    fresh = [
+        _perturbed_forward(
+            tokamak,
+            lambda eq: GSstaticsolver.NKGSsolver(eq, reuse_geometry=reuse_geometry),
+            f,
+        )
+        for f in factors
+    ]
+
+    shared = {}
+
+    def reused(eq):
+        if "solver" not in shared:
+            shared["solver"] = GSstaticsolver.NKGSsolver(
+                eq, reuse_geometry=reuse_geometry
+            )
+        else:
+            shared["solver"].reset()
+        return shared["solver"]
+
+    reused_runs = [_perturbed_forward(tokamak, reused, f) for f in factors]
+
+    for (psi_a, rel_a, _), (psi_b, rel_b, _) in zip(fresh, reused_runs):
+        assert psi_a == psi_b
+        assert rel_a == rel_b
+
+
+def test_reset_restores_initial_state_and_keeps_geometry(tokamak):
+    eq, profiles = _equilibrium(tokamak)
+    solver = GSstaticsolver.NKGSsolver(eq)
+    attributes_new = set(vars(solver))
+    greenfunc, linear = solver.greenfunc, solver.linear_GS_solver
+    rng_state = solver.rng.bit_generator.state
+
+    solver.forward_solve(eq, profiles, target_relative_tolerance=1e-8, suppress=True)
+    solver.rng.random()  # make sure the generator has moved on
+    assert set(vars(solver)) != attributes_new
+
+    solver.reset()
+    assert set(vars(solver)) == attributes_new
+    assert solver.rng.bit_generator.state == rng_state
+    assert solver.greenfunc is greenfunc
+    assert solver.linear_GS_solver is linear

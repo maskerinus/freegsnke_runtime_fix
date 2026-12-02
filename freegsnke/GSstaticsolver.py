@@ -347,6 +347,43 @@ class NKGSsolver:
         # random generator used for NK search direction exploration
         self.rng = np.random.default_rng(seed=seed)
 
+        # what reset() needs to return the solver to this state
+        self._reset_settings = dict(
+            seed=seed, l2_reg=l2_reg, collinearity_reg=collinearity_reg
+        )
+        self._attributes_after_init = frozenset(vars(self)) | {"_attributes_after_init"}
+
+    def reset(self) -> None:
+        """
+        Return the solver to the state it had right after construction, so
+        that it can be reused for another solve with results bit-for-bit
+        identical to those of a newly created solver.
+
+        Restores the random generator (from the original seed) and the
+        Newton–Krylov solver (original regularisation, empty Krylov basis), and
+        removes all attributes set by previous solves (results such as
+        ``relative_change`` or ``jtor``, and internal state). The grid-dependent
+        objects (boundary Green's matrix, linear solver) are kept, which is
+        what makes reuse cheaper than building a new solver.
+
+        Notes
+        -----
+        Only the solver is reset. The ``eq`` and ``profiles`` objects passed to
+        a solve keep their own state (for example the core mask that
+        ``profiles`` remembers between calls); use fresh ones, or copies, for
+        each independent solve.
+        """
+        for name in list(vars(self)):
+            if name not in self._attributes_after_init:
+                delattr(self, name)
+        settings = self._reset_settings
+        self.nksolver = nk_solver.nksolver(
+            problem_dimension=self.nx * self.ny,
+            l2_reg=settings["l2_reg"],
+            collinearity_reg=settings["collinearity_reg"],
+        )
+        self.rng = np.random.default_rng(seed=settings["seed"])
+
     def _build_full_boundary_greens(self) -> np.ndarray:
         """
         Calculates the Greens function giving the responses of boundary nodes to internal nodes:
