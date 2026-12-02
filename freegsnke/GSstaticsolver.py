@@ -176,6 +176,8 @@ class NKGSsolver:
         mg_kwargs: dict | None = None,
         max_batch_size: int | float = 2_000_000_000,
         reuse_geometry: bool = False,
+        boundary_greens: str = "full",
+        lowrank_tol: float = 1e-14,
     ) -> None:
         """
         Initialise the Grad–Shafranov nonlinear solver.
@@ -235,6 +237,27 @@ class NKGSsolver:
             are bit-for-bit identical to building them anew. The cache keeps
             the most recent grid only by default (see `set_geometry_cache_size`
             and `clear_geometry_cache`).
+        boundary_greens : str, optional (default="full")
+            How the boundary flux (the Green's-function contribution of the
+            plasma current to the computational boundary) is evaluated, when
+            `cache_greens=True`:
+
+            - "full": product with the full cached Green's matrix (as before).
+            - "limiter": product over the grid cells inside the limiter only.
+              Exact (agrees with "full" to round-off) and about twice as fast,
+              since the plasma current is zero outside the limiter.
+            - "lowrank": as "limiter", through a truncated singular value
+              decomposition of the limiter-region Green's matrix, keeping
+              singular values above `lowrank_tol` times the largest. The rank
+              hardly grows with the grid, so the product is several times
+              faster than "limiter" on fine grids and uses much less memory.
+
+            In "limiter" and "lowrank" modes, any plasma current found outside
+            the limiter is added exactly, computed on the fly, and
+            ``greenfunc`` is None (the full matrix is not stored).
+        lowrank_tol : float, optional (default=1e-14)
+            Relative truncation threshold of the singular values in
+            ``boundary_greens="lowrank"`` mode.
 
         Raises
         ------
@@ -325,7 +348,24 @@ class NKGSsolver:
         self.bndry_indices = bndry_indices
 
         # Cache Greens function if necessary
-        if cache_greens:
+        if boundary_greens not in ("full", "limiter", "lowrank"):
+            raise ValueError(
+                f"boundary_greens must be 'full', 'limiter' or 'lowrank', not {boundary_greens!r}"
+            )
+        if boundary_greens != "full" and not cache_greens:
+            raise ValueError(
+                f"boundary_greens={boundary_greens!r} requires cache_greens=True"
+            )
+        self.boundary_greens = boundary_greens
+        self.boundary_greens_cached = bool(cache_greens)
+
+        if cache_greens and boundary_greens != "full":
+            self.greenfunc = None
+            self._max_batch_size = None
+            self._setup_reduced_boundary_greens(
+                eq, boundary_greens, lowrank_tol, geometry
+            )
+        elif cache_greens:
             if geometry is not None and "boundary_greens" in geometry:
                 self.greenfunc = geometry["boundary_greens"]
             else:
@@ -383,6 +423,100 @@ class NKGSsolver:
             collinearity_reg=settings["collinearity_reg"],
         )
         self.rng = np.random.default_rng(seed=settings["seed"])
+
+    def _boundary_greens_on_cells(self, cells: np.ndarray) -> np.ndarray:
+        """
+        Green's matrix from the given grid cells (sources) to the boundary
+        nodes, i.e. the columns ``cells`` of the full boundary Green's matrix
+        reshaped to (n_boundary_nodes, nx*ny), with the same values.
+
+        Parameters
+        ----------
+        cells : np.ndarray
+            Flat (C-order) indices of the source grid cells.
+
+        Returns
+        -------
+        np.ndarray
+            Array of shape (n_boundary_nodes, len(cells)), including the dRdZ
+            factor; columns of boundary-node sources are zero, as in the full
+            matrix.
+        """
+        bndry_indices = self.bndry_indices
+        n_bndry_nodes = bndry_indices.shape[0]
+        R_1D = self.R[:, 0]
+        Z_1D = self.Z[0, :]
+        Rc = self.R.reshape(-1)[cells]
+        Zc = self.Z.reshape(-1)[cells]
+        g = np.empty((n_bndry_nodes, len(cells)))
+        num_batches = min(16, max(n_bndry_nodes, 1))
+        batch_len = max(n_bndry_nodes // num_batches, 1)
+        for start in range(0, n_bndry_nodes, batch_len):
+            end = min(start + batch_len, n_bndry_nodes)
+            Greens(
+                Rc[np.newaxis, :],
+                Zc[np.newaxis, :],
+                R_1D[bndry_indices[start:end, 0]][:, np.newaxis],
+                Z_1D[bndry_indices[start:end, 1]][:, np.newaxis],
+                scale_factor=self.dRdZ,
+                out=g[start:end],
+            )
+        # sources on boundary nodes are excluded, as in the full matrix
+        bndry_flat = bndry_indices[:, 0] * self.ny + bndry_indices[:, 1]
+        g[:, np.isin(cells, bndry_flat)] = 0
+        return g
+
+    def _setup_reduced_boundary_greens(
+        self, eq: object, mode: str, lowrank_tol: float, geometry: dict | None
+    ) -> None:
+        """
+        Prepare the boundary-flux data for ``boundary_greens`` modes "limiter"
+        and "lowrank" (see `__init__`), reusing the geometry cache if enabled.
+
+        Parameters
+        ----------
+        eq : FreeGSNKE equilibrium object
+            Provides the limiter mask (``eq.limiter_handler.mask_inside_limiter``).
+        mode : str
+            "limiter" or "lowrank".
+        lowrank_tol : float
+            Relative singular value threshold ("lowrank" only).
+        geometry : dict or None
+            Geometry cache entry for this grid, or None.
+        """
+        handler = getattr(eq, "limiter_handler", None)
+        if handler is None or not hasattr(handler, "mask_inside_limiter"):
+            raise ValueError(
+                f"boundary_greens={mode!r} needs the limiter mask "
+                "(eq.limiter_handler.mask_inside_limiter)"
+            )
+        mask = np.asarray(handler.mask_inside_limiter, dtype=bool).reshape(-1)
+        key = (
+            "boundary",
+            mode,
+            float(lowrank_tol) if mode == "lowrank" else None,
+            hashlib.sha1(np.packbits(mask).tobytes()).hexdigest(),
+        )
+        if geometry is not None and key in geometry:
+            data = geometry[key]
+        else:
+            cells_in = np.flatnonzero(mask)
+            g_in = self._boundary_greens_on_cells(cells_in)
+            data = {"cells_in": cells_in, "cells_out": np.flatnonzero(~mask)}
+            if mode == "limiter":
+                data["G_in"] = g_in
+            else:
+                U, S, Vt = np.linalg.svd(g_in, full_matrices=False)
+                rank = max(int(np.sum(S > lowrank_tol * S[0])), 1)
+                data["US"] = np.ascontiguousarray(U[:, :rank] * S[np.newaxis, :rank])
+                data["Vt"] = np.ascontiguousarray(Vt[:rank])
+                del U, S, Vt, g_in
+            for arr in data.values():
+                arr.flags.writeable = False
+            if geometry is not None:
+                geometry[key] = data
+        self._boundary_data = data
+        self.boundary_greens_rank = data["Vt"].shape[0] if mode == "lowrank" else None
 
     def _build_full_boundary_greens(self) -> np.ndarray:
         """
@@ -456,7 +590,22 @@ class NKGSsolver:
         # Contract:
         #  greenfunc axis (1,2) with jtor axis (0,1)
 
-        if self.greenfunc is not None:
+        if getattr(self, "boundary_greens", "full") != "full":
+            data = self._boundary_data
+            jtor = self.jtor.reshape(-1)
+            j_in = jtor[data["cells_in"]]
+            if self.boundary_greens == "limiter":
+                psi_bnd = data["G_in"] @ j_in
+            else:
+                psi_bnd = data["US"] @ (data["Vt"] @ j_in)
+            # plasma current outside the limiter (normally none): add it exactly
+            j_out = jtor[data["cells_out"]]
+            if np.any(j_out):
+                nz = np.flatnonzero(j_out)
+                cells = data["cells_out"][nz]
+                psi_bnd = psi_bnd + self._boundary_greens_on_cells(cells) @ j_out[nz]
+
+        elif self.greenfunc is not None:
             psi_bnd = np.tensordot(self.greenfunc, self.jtor, axes=([1, 2], [0, 1]))
 
         else:
