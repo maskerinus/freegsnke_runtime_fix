@@ -31,6 +31,7 @@ from scipy import interpolate
 from . import critical, equilibrium, limiter_func
 from .build_machine import copy_tokamak
 from .copying import copy_into
+from .machine import psi_greens_and_vec
 
 
 class Equilibrium(equilibrium.Equilibrium):
@@ -321,8 +322,10 @@ class Equilibrium(equilibrium.Equilibrium):
         coil = self.tokamak[coil_name]
 
         self._pgreen = dict(self._pgreen)
-        self._pgreen[coil_name] = coil.createPsiGreens(self.R, self.Z)
-        new_vgreen_row = coil.createPsiGreensVec(self.R, self.Z)[np.newaxis, ...]
+        self._pgreen[coil_name], new_vgreen_row = psi_greens_and_vec(
+            coil, self.R, self.Z
+        )
+        new_vgreen_row = new_vgreen_row[np.newaxis, ...]
         self._vgreen = np.concatenate(
             [self._vgreen[:insert_index], new_vgreen_row, self._vgreen[insert_index:]],
             axis=0,
@@ -475,8 +478,10 @@ class Equilibrium(equilibrium.Equilibrium):
         coil = self.tokamak[added_name]
 
         self._pgreen = dict(self._pgreen)
-        self._pgreen[added_name] = coil.createPsiGreens(self.R, self.Z)
-        new_vgreen_row = coil.createPsiGreensVec(self.R, self.Z)[np.newaxis, ...]
+        self._pgreen[added_name], new_vgreen_row = psi_greens_and_vec(
+            coil, self.R, self.Z
+        )
+        new_vgreen_row = new_vgreen_row[np.newaxis, ...]
         self._vgreen = np.concatenate([self._vgreen, new_vgreen_row], axis=0)
 
         self.tokamak_psi = self.tokamak.calcPsiFromGreens(pgreen=self._pgreen)
@@ -570,13 +575,14 @@ class Equilibrium(equilibrium.Equilibrium):
                 if label not in self.tokamak.coil_order:
                     continue
                 coil = self.tokamak[label]
-                self._pgreen[label] = coil.createPsiGreens(self.R, self.Z)
-                self._vgreen[self.tokamak.coil_order[label]] = coil.createPsiGreensVec(
-                    self.R, self.Z
-                )
+                (
+                    self._pgreen[label],
+                    self._vgreen[self.tokamak.coil_order[label]],
+                ) = psi_greens_and_vec(coil, self.R, self.Z)
         else:
-            self._pgreen = self.tokamak.createPsiGreens(self.R, self.Z)
-            self._vgreen = self.tokamak.createPsiGreensVec(self.R, self.Z)
+            self._pgreen, self._vgreen = self.tokamak.createPsiGreensAndVec(
+                self.R, self.Z
+            )
 
         self.tokamak_psi = self.tokamak.calcPsiFromGreens(pgreen=self._pgreen)
 

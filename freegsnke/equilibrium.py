@@ -141,8 +141,14 @@ class Equilibrium:
 
         # generate Greens function mappings (used
         # in self.psi() to speed up calculations)
-        self._pgreen = self.tokamak.createPsiGreens(self.R, self.Z)
-        self._vgreen = self.tokamak.createPsiGreensVec(self.R, self.Z)
+        if hasattr(self.tokamak, "createPsiGreensAndVec"):
+            # each Green's function evaluated once (bit-identical to the two calls below)
+            self._pgreen, self._vgreen = self.tokamak.createPsiGreensAndVec(
+                self.R, self.Z
+            )
+        else:
+            self._pgreen = self.tokamak.createPsiGreens(self.R, self.Z)
+            self._vgreen = self.tokamak.createPsiGreensVec(self.R, self.Z)
         # self._updatePlasmaPsi(psi)  # Needs to be after _pgreen
 
         # assign plasma current

@@ -1716,6 +1716,35 @@ class Machine:
             i += 1
         return pgreen
 
+    def createPsiGreensAndVec(
+        self, R: np.ndarray, Z: np.ndarray
+    ) -> tuple[dict[str, object], np.ndarray]:
+        """
+        Compute both ``createPsiGreens`` and ``createPsiGreensVec`` while
+        evaluating each coil's Green's function only once.
+
+        The results are bit-for-bit identical to calling the two methods
+        separately (see `psi_greens_and_vec`), at about half the cost.
+
+        Parameters
+        ----------
+        R : np.ndarray
+            Radial positions to evaluate at [m].
+        Z : np.ndarray
+            Vertical positions to evaluate at [m] (same shape as `R`).
+
+        Returns
+        -------
+        tuple
+            ``(pgreen, vgreen)``: the dictionary returned by
+            ``createPsiGreens`` and the array returned by ``createPsiGreensVec``.
+        """
+        pgreen = {}
+        vgreen = np.zeros([len(self.coils)] + list(np.shape(R)))
+        for i, (label, coil) in enumerate(self.coils):
+            pgreen[label], vgreen[i] = psi_greens_and_vec(coil, R, Z)
+        return pgreen, vgreen
+
     def createBrGreensVec(
         self,
         R: np.ndarray,
@@ -4287,3 +4316,60 @@ if __name__ == "__main__":
     # Define a machine with a single coil
     coils = [{"R": 2.0, "Z": "-1.5", "label": "P1", "current": 3.0}]
     tokamak = Machine(coils)
+
+
+def psi_greens_and_vec(
+    coil: object, R: np.ndarray | float, Z: np.ndarray | float
+) -> tuple[object, np.ndarray]:
+    """
+    Return ``(coil.createPsiGreens(R, Z), coil.createPsiGreensVec(R, Z))``
+    while evaluating the underlying Green's functions only once.
+
+    The shortcut is used only where the two methods are known to perform the
+    same computation, so the results are bit-for-bit identical:
+
+    - `Coil` and its subclasses (MultiCoil, ShapedCoil, PassiveStructure) and
+      `Solenoid`, when they do not override these methods: both methods return
+      ``controlPsi(R, Z)``;
+    - `Circuit`, when it does not override these methods: the vector is
+      ``sum(multiplier * G_k)`` over its sub-coils, accumulated in the same
+      order as ``Circuit.createPsiGreensVec``, from the per-sub-coil Green's
+      functions that ``createPsiGreens`` returns.
+
+    Any other object falls back to calling both methods.
+
+    Parameters
+    ----------
+    coil : object
+        A coil, circuit or solenoid of the machine.
+    R : np.ndarray or float
+        Radial position(s) to evaluate at [m].
+    Z : np.ndarray or float
+        Vertical position(s) to evaluate at [m].
+
+    Returns
+    -------
+    tuple
+        ``(pgreen, vgreen)`` for this coil.
+    """
+    cls = type(coil)
+    for base in (Circuit, Solenoid, Coil):
+        if (
+            isinstance(coil, base)
+            and cls.createPsiGreens is base.createPsiGreens
+            and cls.createPsiGreensVec is base.createPsiGreensVec
+        ):
+            break
+    else:
+        return coil.createPsiGreens(R, Z), coil.createPsiGreensVec(R, Z)
+
+    pgreen = coil.createPsiGreens(R, Z)
+    if base is Circuit:
+        if not (isinstance(pgreen, dict) and len(pgreen) == len(coil.coils)):
+            # e.g. repeated sub-coil labels: the dictionary does not hold every term
+            return pgreen, coil.createPsiGreensVec(R, Z)
+        vgreen = np.zeros(np.shape(R))
+        for label, _, multiplier in coil.coils:
+            vgreen += multiplier * pgreen[label]
+        return pgreen, vgreen
+    return pgreen, np.array(pgreen, dtype=float, copy=True)

@@ -347,8 +347,9 @@ class nl_solver:
                     eq.tokamak.coils, eq.tokamak.coils_dict, pairs
                 ):
                     build_tokamak_R_and_M(eq.tokamak)
-                    eq._pgreen = eq.tokamak.createPsiGreens(eq.R, eq.Z)
-                    eq._vgreen = eq.tokamak.createPsiGreensVec(eq.R, eq.Z)
+                    eq._pgreen, eq._vgreen = eq.tokamak.createPsiGreensAndVec(
+                        eq.R, eq.Z
+                    )
 
             # Reflection-average the machine operators:
             #   R_sym = (R + S_m R) / 2,
