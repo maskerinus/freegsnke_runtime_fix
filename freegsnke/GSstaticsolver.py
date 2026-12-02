@@ -1762,6 +1762,7 @@ class NKGSsolver:
         forward_tolerance_increase: float = 100,
         max_rel_psit: float = 0.02,
         damping_factor: float = 0.995,
+        adaptive_psit_cap: bool = True,
         use_full_Jacobian: bool = True,
         full_jacobian_handover: list[float] = [1e-5, 7e-3],
         l2_reg_fj: float = 1e-8,
@@ -1884,6 +1885,17 @@ class NKGSsolver:
             across iterations:
                 allowed_change *= damping_factor**iteration
 
+        adaptive_psit_cap : bool, optional (default=True)
+            Close to the solution, cap each coil-current update so that the
+            relative change of the tokamak flux does not exceed the mean of the
+            last six updates. This makes the updates shrink progressively. If
+            False, the cap is `max_rel_psit` throughout. Vertically unstable
+            plasmas (e.g. strongly elongated, shape-constrained cases) need the
+            coils to keep acting until the plasma has converged: use False,
+            together with Picard_handover=0, max_iter_per_update=1,
+            damping_factor=1, a large max_rel_psit and a large
+            max_rel_update_size.
+
         use_full_Jacobian : bool, optional (default=True)
             If True, enables switching to full Jacobian optimisation
             when sufficiently close to convergence.
@@ -2005,7 +2017,10 @@ class NKGSsolver:
             # --------------------------------------------------------
             if check_equilibrium:
                 # adaptive restriction on tokamak flux update
-                this_max_rel_psit = np.mean(self.rel_psit_updates[-6:])
+                if adaptive_psit_cap:
+                    this_max_rel_psit = np.mean(self.rel_psit_updates[-6:])
+                else:
+                    this_max_rel_psit = 1.0 * max_rel_psit
                 this_max_rel_update_size = 1.0 * max_rel_update_size
 
                 # regularisation scaling
@@ -2262,6 +2277,7 @@ class NKGSsolver:
         forward_tolerance_increase: float = 100,
         max_rel_psit: float = 0.01,
         damping_factor: float = 0.98,
+        adaptive_psit_cap: bool = True,
         use_full_Jacobian: bool = True,
         full_jacobian_handover: list[float] = [1e-5, 7e-3],
         l2_reg_fj: float = 1e-8,
@@ -2407,6 +2423,10 @@ class NKGSsolver:
             Exponential damping applied to the allowed tokamak flux change
             across iterations to encourage convergence.
 
+        adaptive_psit_cap : bool, optional (default=True)
+            (Inverse mode only)
+            See `inverse_solve`. Set to False for vertically unstable plasmas.
+
         use_full_Jacobian : bool, optional (default=True)
             (Inverse mode only)
             If True, switches to full plasma-aware Jacobian when sufficiently
@@ -2488,6 +2508,7 @@ class NKGSsolver:
                 # forward_tolerance_increase_factor=forward_tolerance_increase_factor,
                 max_rel_psit=max_rel_psit,
                 damping_factor=damping_factor,
+                adaptive_psit_cap=adaptive_psit_cap,
                 full_jacobian_handover=full_jacobian_handover,
                 use_full_Jacobian=use_full_Jacobian,
                 l2_reg_fj=l2_reg_fj,
