@@ -2213,6 +2213,7 @@ class NKGSsolver:
         full_jacobian_handover: list[float] = [1e-5, 7e-3],
         l2_reg_fj: float = 1e-8,
         force_up_down_symmetric: bool = False,
+        newton_polish: bool | None = None,
         verbose: bool = False,
         suppress: bool = False,
     ) -> None:
@@ -2364,6 +2365,14 @@ class NKGSsolver:
         force_up_down_symmetric : bool, optional (default=False)
             If True, projects the initial plasma flux and enforces up-down
             symmetry in all main and full-Jacobian forward solves.
+
+        newton_polish : bool or None, optional (default=None)
+            If the coil-current iterations end above the target tolerance,
+            finish the plasma at the final coil currents with the
+            Newton–Krylov stage of `forward_solve` (needs a smooth residual,
+            i.e. ``profiles.edge_smoothing``). The iterations themselves never
+            use it. None turns it on exactly when ``profiles.edge_smoothing``
+            is True.
 
         verbose : bool, optional (default=False)
             If True, prints iteration progress and diagnostic information.
@@ -2681,6 +2690,10 @@ class NKGSsolver:
                 max_rel_update_size=this_max_rel_update_size,
                 force_up_down_symmetric=force_up_down_symmetric,
                 suppress=True,
+                # the inverse loop alternates coil updates with a few plasma
+                # iterations: a full Newton finish of the plasma at every coil
+                # update stalls the coil optimisation
+                newton_polish=False,
             )
 
             # updated GS residual
@@ -2696,6 +2709,23 @@ class NKGSsolver:
                 check_equilibrium = True
             else:
                 check_equilibrium = False
+
+        # ============================================================
+        # Newton–Krylov finish of the plasma at the final coil currents
+        # (smooth residuals only, see forward_solve)
+        # ============================================================
+        if newton_polish is None:
+            newton_polish = bool(getattr(profiles, "edge_smoothing", False))
+        if newton_polish and (rel_change_full > target_relative_tolerance):
+            self.forward_solve(
+                eq,
+                profiles,
+                target_relative_tolerance=target_relative_tolerance,
+                max_solving_iterations=1,
+                suppress=True,
+                newton_polish=True,
+            )
+            rel_change_full = 1.0 * self.relative_change
 
         # ============================================================
         # Final reporting
