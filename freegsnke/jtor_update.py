@@ -569,6 +569,8 @@ class Jtor_universal:
 
         self.inputs = [opt[0][2], psi_bndry, limiter_core_mask]
         self.has_relevant_xpoint = has_relevant_xpoint
+        # critical points of this evaluation, for edge smoothing in Jtor_part2
+        self._edge_critical_points = (opt, xpt)
 
         jtor = Jtor_part2(R, Z, psi, opt[0][2], psi_bndry, limiter_core_mask)
         return (
@@ -1341,6 +1343,7 @@ class GeneralPprimeFFprime(jtor.GeneralPprimeFFprime, Jtor_universal):
         copy_into(self, obj, "L")
         copy_into(self, obj, "fast")
         copy_into(self, obj, "interpolator")
+        obj.edge_smoothing = getattr(self, "edge_smoothing", False)
         copy_into(self, obj, "psi_n", mutable=True)
         copy_into(self, obj, "pprime_data", mutable=True)
         copy_into(self, obj, "ffprime_data", mutable=True)

@@ -1030,6 +1030,58 @@ class NKGSsolver:
         except Exception:
             pass
 
+    def _newton_polish(
+        self,
+        psi_start: np.ndarray,
+        profiles: object,
+        target_relative_tolerance: float,
+        maxiter: int,
+    ):
+        """
+        Standard matrix-free Newton–Krylov solve of F(ψ) = 0 from ``psi_start``.
+
+        Uses ``scipy.optimize.newton_krylov`` (LGMRES inner solver, Armijo line
+        search) on the residual scaled by the dynamic range of ``psi_start``, so
+        that its max-norm tolerance matches ``relative_del_residual``.
+
+        Returns
+        -------
+        (psi, rel_change) or None
+            The final flattened plasma flux and its relative residual, with the
+            profiles synchronised to it; None if the solve could not produce an
+            evaluable finite state.
+        """
+        from scipy.optimize import NoConvergence, newton_krylov
+
+        del_psi = np.amax(psi_start) - np.amin(psi_start)
+        tokamak_psi = self.tokamak_psi
+
+        def scaled_residual(x):
+            return self.F_function(x, tokamak_psi, profiles) / del_psi
+
+        try:
+            x = newton_krylov(
+                scaled_residual,
+                np.copy(psi_start),
+                f_tol=0.5 * target_relative_tolerance,
+                maxiter=maxiter,
+                method="lgmres",
+                inner_maxiter=60,
+            )
+        except NoConvergence as e:
+            x = np.asarray(e.args[0]) if e.args else None
+        except Exception:
+            # e.g. a trial state without O-/X-points
+            return None
+        if (x is None) or (not np.all(np.isfinite(x))):
+            return None
+        try:
+            res = self.F_function(x, tokamak_psi, profiles)
+        except Exception:
+            return None
+        rel_change, _ = self.relative_del_residual(res, x)
+        return np.asarray(x).reshape(-1), float(rel_change)
+
     def relative_norm_residual(self, res: np.ndarray, psi: np.ndarray) -> float:
         """
         Compute a relative residual using Euclidean (L2) norm normalisation.
@@ -1138,6 +1190,9 @@ class NKGSsolver:
         force_up_down_symmetric: bool = False,
         verbose: bool = False,
         suppress: bool = False,
+        newton_polish: bool | None = None,
+        newton_polish_threshold: float = 3e-3,
+        newton_polish_maxiter: int = 40,
     ) -> None:
         """
         Solve the forward static Grad–Shafranov (GS) equilibrium problem.
@@ -1214,6 +1269,23 @@ class NKGSsolver:
         suppress : bool
             Suppresses all print output.
 
+        newton_polish : bool or None
+            Once the relative residual is at or below ``newton_polish_threshold``,
+            finish the solve with a standard matrix-free Newton–Krylov method
+            (``scipy.optimize.newton_krylov``, LGMRES inner solver) instead of the
+            built-in iterations. This needs a residual that is smooth in ψ, so it
+            is meant for profiles with ``edge_smoothing=True``; with a binary
+            plasma mask the residual is piecewise constant near the solution and
+            the finish stage cannot converge. None (default) turns it on exactly
+            when ``profiles.edge_smoothing`` is True. If the finish stage fails,
+            the best state found so far is kept.
+
+        newton_polish_threshold : float
+            Relative residual at which the finish stage takes over.
+
+        newton_polish_maxiter : int
+            Maximum number of outer Newton iterations of the finish stage.
+
         Notes
         -----
         Updates ``eq.plasma_psi``, the profiles (via ``Jtor``) and the internal
@@ -1246,6 +1318,9 @@ class NKGSsolver:
         picard_flag = 0
         step_exhausted = False
         self.step_exhausted = False
+        if newton_polish is None:
+            newton_polish = bool(getattr(profiles, "edge_smoothing", False))
+        self.newton_polish_used = False
 
         # ------------------------------------------------------------
         # Initial trial plasma flux
@@ -1332,6 +1407,10 @@ class NKGSsolver:
         while (rel_change > target_relative_tolerance) * (
             iterations < max_solving_iterations
         ):
+
+            # hand over to the Newton–Krylov finish stage (see below)
+            if newton_polish and rel_change <= newton_polish_threshold:
+                break
 
             # --------------------------------------------------------
             # Choose solver type
@@ -1536,6 +1615,54 @@ class NKGSsolver:
             log = []
 
             iterations += 1
+
+        # ------------------------------------------------------------
+        # Newton–Krylov finish stage (smooth residuals, e.g. edge smoothing)
+        # ------------------------------------------------------------
+        if (
+            newton_polish
+            and (not step_exhausted)
+            and (rel_change > target_relative_tolerance)
+        ):
+            if self.best_relative_change < rel_change:
+                start_psi, start_rel = np.copy(self.best_psi), self.best_relative_change
+            else:
+                start_psi, start_rel = np.copy(trial_plasma_psi), rel_change
+            if start_rel <= newton_polish_threshold:
+                polished = self._newton_polish(
+                    start_psi,
+                    profiles,
+                    target_relative_tolerance,
+                    newton_polish_maxiter,
+                )
+                if (polished is not None) and (polished[1] < start_rel):
+                    trial_plasma_psi, rel_change = polished
+                    self.best_psi = np.copy(trial_plasma_psi)
+                    self.best_relative_change = 1.0 * rel_change
+                    self.relative_change = 1.0 * rel_change
+                    self.newton_polish_used = True
+                    log.append(
+                        f"Newton-Krylov finish stage: relative error = {rel_change:.2e}"
+                    )
+                else:
+                    log.append(
+                        "Newton-Krylov finish stage did not improve the solution."
+                    )
+                    # the finish stage may have left the profiles at an
+                    # exploratory state: resynchronise with the state kept
+                    self.F_function(
+                        (
+                            self.best_psi
+                            if self.best_relative_change < rel_change
+                            else trial_plasma_psi
+                        ),
+                        self.tokamak_psi,
+                        profiles,
+                    )
+            if verbose:
+                for x in log:
+                    print(x)
+            log = []
 
         # ------------------------------------------------------------
         # Finalise solution : update eq with new solution (compare to best on record)

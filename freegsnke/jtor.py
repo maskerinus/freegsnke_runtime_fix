@@ -27,11 +27,148 @@ from __future__ import annotations
 import numpy as np
 from numpy import pi, sqrt
 from scipy.interpolate import CubicSpline, UnivariateSpline
+from scipy.ndimage import binary_dilation
 from scipy.special import beta as spbeta
 from scipy.special import betainc as spbinc
 
 from . import critical
 from .gradshafranov import mu0
+
+
+def _strip_fraction(s: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """
+    Fraction of a cell of half-widths (a, b) along the normal that lies on the
+    positive side of a straight line at signed distance s from the cell centre.
+
+    This is the distribution function of the sum of two uniform variables of
+    half-widths a and b, evaluated at s (exact for a straight line). Cells
+    with a = b = 0 get NaN.
+    """
+    A = np.maximum(a, b)
+    B = np.minimum(a, b)
+    frac = np.zeros(np.shape(s), dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        hi = s >= A + B
+        q1 = (s > -(A + B)) & (s <= -(A - B))
+        q3 = (s >= A - B) & (s < A + B)
+        mid = (s > -(A - B)) & (s < A - B)
+        frac[hi] = 1.0
+        frac[mid] = ((s + A) / (2 * A))[mid]
+        frac[q1] = ((s + A + B) ** 2 / (8 * A * B))[q1]
+        frac[q3] = (1.0 - (A + B - s) ** 2 / (8 * A * B))[q3]
+    frac[~(A > 0)] = np.nan
+    return frac
+
+
+def edge_cell_fractions(
+    psi_norm: np.ndarray,
+    mask: np.ndarray,
+    dR: float,
+    dZ: float,
+    inside_limiter: np.ndarray | None = None,
+    R: np.ndarray | None = None,
+    Z: np.ndarray | None = None,
+    cuts: list | None = None,
+) -> np.ndarray:
+    """
+    Fraction of each grid cell that lies inside the plasma boundary
+    (psi_norm = 1), for a smooth treatment of the plasma edge.
+
+    With a binary plasma mask, a cell carries current only if its centre lies
+    inside the boundary, so the plasma current changes in jumps of one cell as
+    the boundary moves. When the profiles do not vanish at the edge, these
+    jumps make the Grad-Shafranov residual discontinuous and can stop a
+    Newton solve from converging. Here each cell near the boundary gets the
+    area fraction of the cell on the inside of the boundary, approximated
+    locally by a straight line through the cell: with s the signed distance
+    of the cell centre from the boundary along its normal (positive inside,
+    s = (1 - psi_norm) / |grad psi_norm|), the fraction is the distribution
+    function of the sum of two uniform variables of half-widths
+    |n_R| dR / 2 and |n_Z| dZ / 2 evaluated at s (exact for a straight
+    boundary). The result is a continuous function of psi.
+
+    The binary core mask also excludes a block of cells around each X-point
+    and cuts the core at a line through the X-point (perpendicular to the
+    segment from the O-point), see `critical.inside_mask`. Both move in jumps
+    with the X-point. Here all cells within two cells of the binary core are
+    candidates, and each straight cut given in ``cuts`` is applied as the
+    area fraction of the cell on the core side of the line, so the result
+    stays continuous as the X-point moves.
+
+    Parameters
+    ----------
+    psi_norm : np.ndarray
+        Normalised flux (psi - psi_axis) / (psi_bndry - psi_axis) on the grid,
+        not clipped.
+    mask : np.ndarray
+        The binary plasma mask (1 inside the plasma, 0 outside).
+    dR, dZ : float
+        Grid spacings [m].
+    inside_limiter : np.ndarray or None, optional
+        Mask of the cells inside the limiter; no current is placed outside.
+    R, Z : np.ndarray or None, optional
+        Grid coordinates [m]; needed with ``cuts``.
+    cuts : list or None, optional
+        Straight cuts as (R0, Z0, nR, nZ): a point on the line and its unit
+        normal pointing to the core side.
+
+    Returns
+    -------
+    np.ndarray
+        Weights in [0, 1]: 1 well inside the plasma, 0 outside, and the inside
+        fraction for the cells crossed by the boundary.
+    """
+    inside = np.asarray(mask) > 0
+    g_R, g_Z = np.gradient(psi_norm, dR, dZ)
+    g = np.hypot(g_R, g_Z)
+    tiny = 1e-300
+    frac = _strip_fraction(
+        (1.0 - psi_norm) / np.maximum(g, tiny),
+        0.5 * dR * np.abs(g_R) / np.maximum(g, tiny),
+        0.5 * dZ * np.abs(g_Z) / np.maximum(g, tiny),
+    )
+    # degenerate cells (no gradient, e.g. at an X-point): binary in psi_norm
+    bad = ~np.isfinite(frac)
+    frac[bad] = psi_norm[bad] < 1.0
+    for R0, Z0, nR, nZ in cuts or []:
+        cut = _strip_fraction(
+            nR * (R - R0) + nZ * (Z - Z0),
+            0.5 * dR * abs(nR) * np.ones_like(frac),
+            0.5 * dZ * abs(nZ) * np.ones_like(frac),
+        )
+        frac *= np.where(np.isfinite(cut), cut, 1.0)
+    # cells that can carry current: the binary core and its neighbours
+    # (wide enough to contain the excluded block around an X-point)
+    candidates = binary_dilation(
+        inside, structure=np.ones((3, 3), dtype=bool), iterations=2
+    )
+    if inside_limiter is not None:
+        candidates &= np.asarray(inside_limiter) > 0
+    return np.where(candidates, np.clip(frac, 0.0, 1.0), 0.0)
+
+
+def xpoint_cuts(opt: np.ndarray, xpt: np.ndarray) -> list:
+    """
+    The straight cuts through the X-points that `critical.inside_mask` applies
+    to the core mask, as (R0, Z0, nR, nZ) for `edge_cell_fractions`.
+    """
+    cuts = []
+    if opt is None or xpt is None or len(xpt) == 0 or len(opt) == 0:
+        return cuts
+    opt = np.asarray(opt)
+    xpt = np.asarray(xpt)
+    used = [xpt[0]]
+    if len(xpt) > 1 and (
+        np.abs((xpt[0, 2] - xpt[1, 2]) / (opt[0, 2] - xpt[0, 2])) < 0.1
+    ):
+        used.append(xpt[1])
+    for x in used:
+        nR, nZ = opt[0, 0] - x[0], opt[0, 1] - x[1]
+        n = np.hypot(nR, nZ)
+        if n > 0:
+            cuts.append((x[0], x[1], nR / n, nZ / n))
+    return cuts
+
 
 # Gauss-Legendre nodes/weights (on [-1, 1]) used to integrate p' and FF' over psi_n
 _GAUSS_LEGENDRE_NODES, _GAUSS_LEGENDRE_WEIGHTS = np.polynomial.legendre.leggauss(128)
@@ -89,6 +226,7 @@ class Profile(object):
         if core_mask is None:
             core_mask = np.ones_like(psi, dtype=bool)
         uses_xpoint_boundary = len(xpt) > 0 and np.isclose(psi_bndry, xpt[0][2])
+        self._edge_critical_points = (opt, xpt)
         self.opt = opt
         self.xpt = xpt
         self.psi_axis = opt[0][2]
@@ -1679,6 +1817,7 @@ class GeneralPprimeFFprime(Profile):
         Raxis: float = 1,
         Ip_logic: bool = True,
         interpolator: str = "univariate_spline",
+        edge_smoothing: bool = False,
     ) -> None:
         """
         Initialise the class.
@@ -1689,6 +1828,13 @@ class GeneralPprimeFFprime(Profile):
             Total plasma current [A].
         fvac : float
             Vacuum toroidal field strength (f = R*B_tor) [T].
+        edge_smoothing : bool, optional (default=False)
+            If True, the grid cells crossed by the plasma boundary carry the
+            current of the fraction of the cell inside the boundary, instead
+            of all or nothing (see `edge_cell_fractions`). This makes the
+            plasma current a continuous function of the flux, which helps
+            Newton solves converge when the profiles do not vanish at the
+            edge (e.g. H-mode profiles from EFIT).
         psi_n : np.ndarray
             A 1D array of normalised poloidal flux values, corresponding to the data in pprime_data, ffprime_data,
             p_data, and f_data.
@@ -1721,6 +1867,7 @@ class GeneralPprimeFFprime(Profile):
         if self.Ip_logic is False:
             self.L = 1  # no normalisation in this case
         self.interpolator = interpolator
+        self.edge_smoothing = bool(edge_smoothing)
 
         # initialise profile ready for calculation
         self.initialize_profile()
@@ -1890,7 +2037,21 @@ class GeneralPprimeFFprime(Profile):
 
         # put to zero all current outside the LCFS
         if mask is not None:
-            Jtor *= mask
+            if getattr(self, "edge_smoothing", False):
+                psi_norm_raw = (psi - psi_axis) / (psi_bndry - psi_axis)
+                crit = getattr(self, "_edge_critical_points", None)
+                Jtor *= edge_cell_fractions(
+                    psi_norm_raw,
+                    mask,
+                    dR,
+                    dZ,
+                    getattr(self, "mask_inside_limiter", None),
+                    R=R,
+                    Z=Z,
+                    cuts=xpoint_cuts(*crit) if crit is not None else None,
+                )
+            else:
+                Jtor *= mask
 
         # if Ip normalisation is required, do it
         if self.Ip_logic:
